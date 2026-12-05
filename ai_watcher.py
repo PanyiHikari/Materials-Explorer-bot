@@ -28,7 +28,7 @@ def _get_client() -> Optional[AsyncOpenAI]:
         _client = AsyncOpenAI(
             api_key=config.deepseek_api_key,
             base_url="https://api.deepseek.com",
-            timeout=15.0,
+            timeout=60.0,
         )
     return _client
 
@@ -42,9 +42,10 @@ TOOLS = [
             "name": "mp_search",
             "description": (
                 "在 Materials Project 中搜索晶体材料。当用户想查某个化学式、元素组合，"
-                "或者**某个物质名称/俗名/别名（如'萤石'、'石英'、'金红石'）**时使用。"
-                "**如果用户使用的是物质名称/别名，必须原样作为 query 传递，"
-                "不要翻译为化学式**——插件会自动查别名字典并返回对应的晶体列表。"
+                "或者某个物质名称/俗名/别名时使用。支持典型结构写法："
+                "'萤石型结构'、'萤石结构'、'#萤石'、'#CaF2'。"
+                "如果用户使用的是名称、别名或典型结构名称，必须原样作为 query 传递，"
+                "不要翻译或改写；插件会自动查别名字典。"
             ),
             "parameters": {
                 "type": "object",
@@ -52,7 +53,7 @@ TOOLS = [
                     "query": {
                         "type": "string",
                         "description": (
-                            "搜索条件。用 '-' 连接表示仅含这些元素（如 Si-O），"
+                            "搜索条件。支持：Si-O、Si,O、Fe2O3、萤石、萤石型结构、#萤石、#CaF2。用 '-' 连接表示仅含这些元素（如 Si-O），"
                             "用 ',' 连接表示至少含这些元素（如 Si,O），"
                             "直接写化学式表示精确匹配（如 YBa2Cu3O7），"
                             "或者直接写物质别名（如 '萤石'）。"
@@ -138,6 +139,8 @@ TOOLS = [
                 "**如果用户使用的是物质名称/别名，必须原样作为 formula 参数传递，"
                 "不要翻译为化学式，不要替换为其他名称**——插件会自动查别名字典并返回"
                 "对应的晶体列表，再由用户从中选择。"
+                "支持 '萤石型结构'、'萤石结构'、'#萤石'、'#CaF2' 等典型结构写法；"
+                "必须原样传递，不要翻译为化学式。"
                 "注意：调用本工具后，程序会发送'你要查以下哪个晶体？'和搜索结果，"
                 "并中止本轮问答等待用户选择，因此不要在调用本工具后继续生成最终回答。"
             ),
@@ -172,6 +175,49 @@ TOOLS = [
                     "view": {"type": "string", "description": "晶面参数，如 001、111"},
                 },
                 "required": ["material_id", "view"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mp_get_structure_info",
+            "description": (
+                "根据 material_id 获取晶体结构数据，用于问答过程中确认晶胞、"
+                "空间群、点群、原子坐标和对称性。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "material_id": {
+                        "type": "string",
+                        "description": "材料 ID，如 mp-390",
+                    }
+                },
+                "required": ["material_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mp_get_typical_structure_info",
+            "description": (
+                "根据典型结构别名获取结构数据（来自本地 Download/*.cif 缓存；"
+                "只返回结构数据，不生成解释）。当需要典型结构的晶胞参数、空间群、"
+                "原子坐标，以便解释晶体学概念或做结构类比时使用。"
+                "alias 可以是 '#萤石'、'#CaF2'、'#ReO3'，也可以直接写'萤石型结构'。"
+                "如果要生成完整解释或对比回答，请改用 ask_question。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "alias": {
+                        "type": "string",
+                        "description": "典型结构别名，如 '#萤石'、'#CaF2'、'萤石型结构'",
+                    }
+                },
+                "required": ["alias"],
             },
         },
     },
@@ -257,12 +303,17 @@ def _looks_like_mp_command(text: str) -> bool:
                 return True
     return False
 
+def _contains_name(haystack_lower: str, name: str) -> bool:
+    """中文直接子串匹配；英文/数字按词边界匹配，避免 'ice' 命中 'notice'。"""
+    if not name:
+        return False
+    if name.isascii():
+        pattern = r"(?<![a-z0-9])" + re.escape(name) + r"(?![a-z0-9])"
+        return re.search(pattern, haystack_lower) is not None
+    return name in haystack_lower
+
+
 def _get_alias_hint(text: str) -> str:
-    """
-    扫描文本中出现的所有别名，生成一段提示，附加到 system prompt 中。
-    目的是让 AI 知道这些词是别名，调用 mp_search 时必须原样传递，
-    而不是翻译成化学式（如"萤石"→"CaF2"）。
-    """
     from .alias_dict import all_aliases
 
     aliases = all_aliases()
@@ -270,16 +321,67 @@ def _get_alias_hint(text: str) -> str:
         return ""
 
     text_lower = text.lower()
-    hits = [a for a in aliases if a and a.lower() in text_lower]
+    hits: List[str] = []
+    seen_bases = set()
+
+    for alias in aliases:
+        base = alias.lstrip("#＃").strip()
+        if not base:
+            continue
+        base_key = base.lower()
+        # 同一个名称的普通别名与 "#" 典型结构别名只提示一次
+        if base_key in seen_bases:
+            continue
+        if _contains_name(text_lower, base_key):
+            seen_bases.add(base_key)
+            hits.append(alias)
+
     if not hits:
         return ""
 
     hit_str = "、".join(f"「{h}」" for h in hits)
     return (
         f"\n\n**重要提示**：用户消息中出现了别名字典中的词 {hit_str}。"
-        "调用 mp_search 或 mp_search_for_ask 时，必须把这些别名**原样**作为 "
-        "query / formula 参数传递，**不要翻译为化学式，不要替换为其他名称**。"
-        "插件会自动查别名字典并返回对应的晶体列表。"
+        "调用 mp_search 或 mp_search_for_ask 时，必须把这些名称**原样**作为 "
+        "query / formula 参数传递，不要翻译为化学式。"
+        "插件会自动识别普通别名、#典型结构以及“XX型结构”。"
+    )
+
+
+def _get_typical_structure_hint(text: str) -> str:
+    from .alias_dict import find_typical_mentions
+
+    hits = find_typical_mentions(text)
+    if not hits:
+        return ""
+
+    hit_text = "；".join(
+        f"{alias} -> {', '.join(mids)}" for alias, mids in hits
+    )
+    return (
+        "\n\n**典型结构提示**：本条消息可能涉及典型结构 "
+        f"{hit_text}。"
+        "解释概念或做结构类比时，优先调用 mp_get_typical_structure_info(alias=...) "
+        "获取准确的晶胞参数、空间群和原子坐标。"
+        "类比时必须明确说明“这是类比”，且不要把类比结构的晶胞参数、空间群或"
+        "原子坐标当成当前目标晶体的数据。"
+    )
+
+
+def _get_typical_structure_catalog() -> str:
+    """列出别名字典中可用的典型结构，供 AI 判断何时类比。"""
+    from .alias_dict import typical_structure_catalog
+
+    items = typical_structure_catalog()
+    if not items:
+        return ""
+
+    return (
+        "\n\n**可用典型结构目录（别名字典）**：\n- "
+        + "\n- ".join(items)
+        + "\n\n当用户要求“XX型结构”、询问某晶体与典型结构的关系，"
+        "或类比典型结构有助于解释时，调用 mp_get_typical_structure_info(alias=...) "
+        "获取这些结构的真实数据；若用户只是搜索或查询某个具体材料，则不要调用。"
     )
 
 # 内置关键词：覆盖常见查询/问答表达
@@ -414,9 +516,26 @@ async def analyze_message(
             "- '第 N 号'、'N 号' 中的 N 是搜索结果序号，对应 mp_res_cif / mp_res_prev 的 index。\n"
             "- 简短追问（'那它呢''第二个呢'）可以结合历史理解，但若历史中无相关晶体，则不调用。\n"
             "- 对于晶体学问答类问题（'属于什么晶系''4 次轴在哪里'），调用 ask_question。\n"
+            "- 用户说“XX型结构”“#<化学式>”“#<名称>”时，按典型结构处理，"
+            "不要把“型结构”等字样翻译成化学式。\n"
+            "- 如果用户是在问“什么是XX型结构”“它和XX型结构有什么关系/有什么区别”"
+            "“为什么不是XX型结构”等需要解释、对比或类比的问题，"
+            "调用 ask_question（它会在内部获取典型结构数据并生成解释），"
+            "不要直接调用 mp_get_typical_structure_info 只回一堆结构数据。\n"
+            "- 只有用户明确要求查看典型结构的数据（如“给我看看金刚石型结构的晶胞参数”）时，"
+            "才直接调用 mp_get_typical_structure_info。\n"
+            "- 当用户询问某晶体与典型结构的关系、要求用典型结构作类比，"
+            "或解释晶体学概念时类比典型结构有助于理解，应调用 "
+            "mp_get_typical_structure_info(alias=...) 获取典型结构的真实数据；"
+            "回答中必须明确说明“这是类比”，并把相同点/不同点讲清楚"
+            "（配位多面体、空间群/点群、晶胞参数），不能混用两个结构的参数。\n"
+            "- 若用户只是搜索或查询某个具体材料，用 mp_search / mp_get_cif，"
+            "不要调用典型结构工具。\n"
         )
-        # 别名提示（保留之前的逻辑）
+        # 可用典型结构目录 + 本条消息的别名/典型结构提示
+        system_content += _get_typical_structure_catalog()
         system_content += _get_alias_hint(text)
+        system_content += _get_typical_structure_hint(text)
 
         messages: List[Dict[str, Any]] = [
             {"role": "system", "content": system_content}
@@ -594,7 +713,8 @@ async def ask_question(bot, event, question: str):
         "或通过调用 mp_get_structure_info 工具获取，**不得猜测**。\n"
         "2. 如果问题涉及对称元素的位置（例如'4 次轴在哪里'），必须调用 "
         "mp_prev_for_ask 工具，沿该对称元素的晶向渲染投影图，"
-        "并在文字回答中说明投影方向。\n"
+        "并在文字回答中说明投影方向。"
+        "判断对称元素时, 必须证明空间几何中的对称性, 不得仅使用晶胞参数. \n"
         "3. 如果问题中指定了一个与当前晶体不同的化学式，"
         "必须先调用 mp_search_for_ask 搜索，然后询问用户选择哪一个结果。\n"
         "4. 如果问题中明确提到 material_id（如 mp-390），"
@@ -602,12 +722,22 @@ async def ask_question(bot, event, question: str):
         "5. 如果当前晶体为'无'且问题中没有明确 material_id，"
         "根据化学式调用 mp_search_for_ask。\n"
         "6. 如果问题中使用'它'、'这个晶体'、'刚才那个'等指代词，"
-        "请结合上文对话历史理解指代对象。\n\n"
+        "请结合上文对话历史理解指代对象。\n"
+        "7. 如果用户询问“XX型结构”“#<化学式>”“#<名称>”，"
+        "或解释时适合类比典型结构（如萤石、金红石、钙钛矿、闪锌矿、金刚石、石墨、冰、"
+        "ReO3、NaAu2），先调用 "
+        "mp_get_typical_structure_info(alias=...) 获取典型结构数据；"
+        "若问题还涉及当前晶体，再与当前晶体结构数据对比。"
+        "类比只能用于帮助理解，必须明确说明“这是类比”，并讲清相同点/不同点"
+        "（配位多面体、空间群/点群、晶胞参数）；不能把典型结构的晶胞参数、空间群或"
+        "原子坐标当作目标晶体的数据。\n\n"
         f"{current_section}\n\n"
         f"## 参考资料\n{skill_text}"
     )
-    # 别名提示
+    # 可用典型结构目录 + 别名/典型结构提示
+    system_prompt += _get_typical_structure_catalog()
     system_prompt += _get_alias_hint(question)
+    system_prompt += _get_typical_structure_hint(question)
 
     # 4. 构造 message, 含历史
 
@@ -709,6 +839,39 @@ async def ask_question(bot, event, question: str):
                     "content": tool_result,
                 })
 
+            elif name == "mp_get_typical_structure_info":
+                alias = args.get("alias", "").strip()
+                if not alias:
+                    tool_result = "典型结构别名为空"
+                else:
+                    from .alias_dict import lookup_typical
+                    mids = lookup_typical(alias)
+                    if not mids:
+                        tool_result = f"典型结构别名字典中未找到：{alias}"
+                    else:
+                        selected_mid = mids[0]
+                        typical_data = await get_structure_info(selected_mid)
+                        if typical_data:
+                            extra = ""
+                            if len(mids) > 1:
+                                extra = (
+                                    f"（该别名共对应 {len(mids)} 个 mp ID："
+                                    f"{', '.join(mids)}，此处展示 {selected_mid}；"
+                                    "如需其它多晶型可再按 material_id 查询）"
+                                )
+                            tool_result = (
+                                f"典型结构「{alias}」命中 {selected_mid}{extra}\n"
+                                + _format_structure_for_prompt(typical_data)
+                            )
+                        else:
+                            tool_result = f"无法获取典型结构 {selected_mid} 的结构数据。"
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": tool_result,
+                })
+
             else:
                 messages.append({
                     "role": "tool",
@@ -734,9 +897,12 @@ def _format_structure_for_prompt(data: dict) -> str:
 
     # 1. 基本信息
     lines.append(f"### 结构数据: {data.get('material_id', '?')}")
-    formula = data.get("full_formula") or data.get("formula") or ""
-    if formula:
-        lines.append(f"- 化学式: {formula}")
+    reduced_formula = data.get("formula") or ""
+    full_formula = data.get("full_formula") or ""
+    if reduced_formula and full_formula and reduced_formula != full_formula:
+        lines.append(f"- 化学式: {reduced_formula}（晶胞内: {full_formula}）")
+    elif reduced_formula or full_formula:
+        lines.append(f"- 化学式: {reduced_formula or full_formula}")
     if "nsites" in data:
         lines.append(f"- 晶胞内原子数: {data['nsites']}")
 

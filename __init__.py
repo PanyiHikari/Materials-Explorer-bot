@@ -1,4 +1,4 @@
-from nonebot import on_command, on_message, require
+from nonebot import on_command, on_message, require, get_driver
 from nonebot.rule import to_me
 from nonebot.adapters.onebot.v11 import (
     Bot, GroupMessageEvent, Message, MessageSegment
@@ -33,7 +33,11 @@ from .ask_context import get_context, set_context
 from .ask_swt import is_ask_enabled, toggle_ask
 from .ai_memory import clear_group as clear_ai_group, clear_all as clear_ai_all, stats as ai_stats
 
-from .alias_dict import add as add_alias, lookup as lookup_alias
+from .alias_dict import (
+    add as add_alias,
+    lookup as lookup_alias,
+    lookup_typical,
+)
 from .mp_api import resolve_search
 
 from .min_conf import (
@@ -51,12 +55,29 @@ import asyncio
 __plugin_meta__ = PluginMetadata(
     name="Materials Project 工具",
     description="输入 /mp.help 获取帮助信息",
-    usage="输入 /mp.help 获取帮助信息",
+    usage="输入 /mp.help 获取详细帮助信息",
     type="application",
 )
 
 # 工具函数
 
+@get_driver().on_startup
+async def _preload_typical_structure_cifs():
+    """启动时检查 alias_dict 中的典型结构 CIF，并补齐 Download/。"""
+    try:
+        from .mp_api import ensure_alias_cifs
+    except Exception as e:
+        logger.warning(
+            "当前 mp_api.py 中不存在 ensure_alias_cifs（{}），"
+            "已跳过典型结构 CIF 启动预下载；请同步新版 mp_api.py。", e
+        )
+        return
+
+    try:
+        await ensure_alias_cifs()
+    except Exception as e:
+        logger.opt(exception=e).warning("典型结构 CIF 启动预下载失败")
+    
 def _get_group_id(event: GroupMessageEvent) -> str:
     return str(event.group_id)
 
@@ -70,7 +91,7 @@ async def _send_cif(bot: Bot, event: GroupMessageEvent, material_id: str):
     # 保存为临时文件并上传
     tmpdir = tempfile.mkdtemp(prefix="mp_cif_")
     cif_path = os.path.join(tmpdir, f"{material_id}.cif")
-    with open(cif_path, "w") as f:
+    with open(cif_path, "w", encoding="utf-8") as f:
         f.write(cif_text)
 
     try:
@@ -99,9 +120,12 @@ async def _send_vesta_image(
 ):
     """
     渲染并发送晶体结构图片。
-    view: None -> (113)；"tri" -> 三视图；其他 -> (hkl)。
+    view: None -> (113); "tri" -> 三视图；其他 -> (hkl)。
     返回是否至少成功发送了一张图片。
     """
+
+    set_context(_get_group_id(event), material_id)
+
     if view is None:
         views = ["113"]
     elif view.lower() == "tri":
@@ -211,36 +235,39 @@ async def handle_help(bot: Bot, event: GroupMessageEvent):
         "Materials Project 插件指令索引\n"
         "━━━━━━━━━━━━━━━━━━\n"
         "【查询】\n"
-        "/mp <material_id>                  获取对称化 CIF 文件\n"
-        "/mp.prev <material_id> [hkl|tri]   渲染晶体投影图(可指定投影方向和三视图)\n"
+        "/mp <material_id>\n                      --获取对称化 CIF 文件\n"
+        "/mp.prev <material_id> [hkl|tri]\n      --渲染晶体投影图(可指定投影方向和三视图)\n"
         "\n"
         "【搜索与引用】\n"
-        "/mp.search <条件>                  搜索晶体\n"
-        "  nextp / lastp                    翻页(无需 @)\n"
-        "/mp.res <序号>                     获取搜索结果 CIF\n"
-        "/mp.res.prev <序号> [hkl|tri]      渲染搜索结果投影图(可指定投影方向和三视图)\n"
-        "/mp.res.CLR                        清除本群搜索结果\n"
+        "/mp.search <条件>\n                                          --搜索晶体\n"
+        "    nextp / lastp         翻页(无需 @)\n"
+        "/mp.res <序号>\n                           --获取搜索结果 CIF\n"
+        "/mp.res.prev <序号> [hkl|tri]\n      --渲染搜索结果投影图(可指定投影方向和三视图)\n"
+        "/mp.res.CLR\n                          --清除本群搜索结果\n"
         "\n"
         "【搜索条件写法】\n"
-        "  Si-O        仅含 Si 和 O (用 - 连接)\n"
-        "  Si,O        至少含 Si 和 O (用 , 连接)\n"
-        "  Fe2O3       按化学式精确匹配\n"
-        "  萤石        若已在别名字典中，直接查询别名\n"
+        "    Si-O    仅含 Si 和 O (用 - 连接)\n"
+        "    Si,O    至少含 Si 和 O (用 , 连接)\n"
+        "    Fe2O3   按化学式精确匹配\n"
+        "    萤石    若已在别名字典中，直接查询别名\n"
+        "    萤石型结构 / #金红石\n"
+        "                      --按典型结构查询（自动查别名字典）\n"
         "\n"
         "【问答】\n"
-        "/mp.ask <问题>                     询问晶体学或材料学问题\n"
+        "/mp.ask <问题>\n              --询问晶体学或材料学问题\n"
         "  如：/mp.ask 这个晶体属于什么晶系\n"
         "  如：/mp.ask 详细解释为什么它是四方晶系\n"
         "\n"
         "【别名字典】\n"
-        "/mp.dict <别名> [mp ID]            关联别名与晶体\n"
-        "  不填 mp ID 时使用本群最近查询的晶体\n"
+        "/mp.dict <别名> [mp ID]\n                             --关联别名与晶体\n"
+        "    不填 mp ID 时使用本群最近查询的晶体\n"
+        "    别名以 # 开头表示典型结构，调用时优先读本地 CIF 缓存\n"
         "\n"
         "【AI 功能】\n"
-        "/mp.ai.CLR                         清除本群 AI 对话记忆\n"
-        "  AI 胡言乱语时建议使用\n"
-        "/mp.minconf <minconf>              设置 AI 监听最小置信度\n"
-        "  经常误触时建议调高, 对 AI 说话没反应时建议调低"
+        "/mp.ai.CLR\n                    --清除本群 AI 对话记忆\n"
+        "    AI 胡言乱语时建议使用\n"
+        "/mp.minconf <minconf>\n                --设置 AI 监听最小置信度\n"
+        "    经常误触时建议调高, 对 AI 说话没反应时建议调低"
     )
     await bot.send(event, help_text)
 
@@ -718,6 +745,34 @@ async def _dispatch_ai_call(
                 await bot.send(event, f"已将「{alias}」关联到 {material_id}")
             else:
                 await bot.send(event, "写入别名字典失败。")
+
+        elif name == "mp_get_typical_structure_info":
+            alias = args.get("alias", "").strip()
+            if not alias:
+                return
+
+            from .mp_api import get_structure_info
+
+            mids = lookup_typical(alias)
+            if not mids:
+                await bot.send(event, f"未找到典型结构「{alias}」。")
+                return
+
+            if len(mids) > 1:
+                await bot.send(
+                    event,
+                    f"典型结构「{alias}」对应 {len(mids)} 个条目："
+                    f"{', '.join(mids)}；展示首个 {mids[0]}。",
+                )
+
+            data = await get_structure_info(mids[0])
+            if data is None:
+                await bot.send(event, f"未能获取典型结构 {mids[0]} 的结构数据。")
+                return
+
+            formatted = _format_structure_for_prompt(data)
+            for i in range(0, len(formatted), 1500):
+                await bot.send(event, formatted[i:i + 1500])
 
         else:
             logger.warning(f"AI 返回了未知工具: {name}")

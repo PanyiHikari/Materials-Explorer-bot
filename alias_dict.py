@@ -1,8 +1,9 @@
 import glob
 import json
 import os
+import re
 import threading
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from nonebot.log import logger
 
@@ -108,6 +109,175 @@ def _force_reload():
     with _LOCK:
         _cache = None
         _cache_fingerprint = None
+
+
+# ---------------- 典型结构（"#" 前缀） ----------------
+# 约定：典型结构的别名以 "#" 开头，例如 "#金红石"、"#ReO3"。
+# 用户可能写 "#金红石"、"金红石型结构"、"金红石结构"、"金红石"，
+# 这些写法都应解析到同一批 mp ID。
+
+_TYPICAL_PREFIX_CHARS = "#＃"
+_TYPICAL_SUFFIXES = ("型结构", "型晶体", "结构", "型")
+
+
+def _strip_typical_prefix(name: str) -> str:
+    """去掉名称开头的一个或多个 '#' / '＃'。"""
+    s = (name or "").strip()
+    while s and s[0] in _TYPICAL_PREFIX_CHARS:
+        s = s[1:].strip()
+    return s
+
+
+def normalize_structure_name(name: str) -> str:
+    """
+    把典型结构的各种写法归一化为可比较的名称（小写）。
+
+    例：
+        '#金红石'、'金红石型结构'、'金红石结构' -> '金红石'
+        '#CaF2'、'CaF2型结构'                  -> 'caf2'
+    """
+    s = _strip_typical_prefix(name)
+    for suffix in _TYPICAL_SUFFIXES:
+        if s.endswith(suffix) and len(s) > len(suffix):
+            s = s[: -len(suffix)].strip()
+            break
+    return s.lower()
+
+
+def is_typical_alias(alias: str) -> bool:
+    """判断一个别名字典键是否以 '#' 开头（典型结构）。"""
+    return (alias or "").strip().startswith(("#", "＃"))
+
+
+def all_typical_aliases() -> List[str]:
+    """返回所有典型结构别名（'#' 前缀键），按字典加载顺序。"""
+    with _LOCK:
+        return [k for k in _get_cache().keys() if is_typical_alias(k)]
+
+
+def lookup_typical(name: str) -> List[str]:
+    """
+    查询典型结构别名对应的 mp ID。
+
+    支持：
+      - '#金红石' / '金红石型结构' / '金红石结构' / '金红石'
+      - '#CaF2' / 'CaF2型结构'
+      - '#ReO3' / 'ReO3型结构'
+
+    匹配顺序：先匹配 '#' 前缀的典型结构键，再回退到普通别名
+    （这样 "萤石型结构" 也能命中旧字典里的 "萤石"）。
+    """
+    key = normalize_structure_name(name)
+    if not key:
+        return []
+
+    with _LOCK:
+        data = _get_cache()
+
+        # 1) 典型结构键优先
+        for alias, ids in data.items():
+            if is_typical_alias(alias) and normalize_structure_name(alias) == key:
+                return list(ids)
+
+        # 2) 普通别名回退
+        for alias, ids in data.items():
+            if not is_typical_alias(alias) and normalize_structure_name(alias) == key:
+                return list(ids)
+
+    return []
+
+
+def looks_like_typical_query(query: str) -> bool:
+    """
+    判断搜索词是否在请求“典型结构”。
+
+    满足任一条件即视为典型结构查询：
+      - 以 '#' / '＃' 开头；
+      - 以“型结构”“型晶体”“结构”“型”结尾。
+    """
+    s = (query or "").strip()
+    if not s:
+        return False
+    if s.startswith(("#", "＃")):
+        return True
+
+    # 去掉 '#' 后再判断后缀（防止 '#' 前缀 + '型结构' 同时出现时漏判）
+    base = _strip_typical_prefix(s)
+    return any(
+        base.endswith(suffix) and len(base) > len(suffix)
+        for suffix in _TYPICAL_SUFFIXES
+    )
+
+
+def find_typical_mentions(text: str) -> List[Tuple[str, List[str]]]:
+    """
+    从一段文本中找出提到的典型结构，返回 [(别名, [mp ID...]) ...]。
+
+    用于给 AI 注入“本条消息涉及哪些典型结构”的提示。支持：
+      - '#金刚石'、'#CaF2'
+      - '萤石型结构'、'金刚石结构'
+      - 文本中直接出现的已知典型结构名（如“类似石墨”）
+    """
+    if not text:
+        return []
+
+    text_lower = text.lower()
+    found: List[Tuple[str, List[str]]] = []
+    seen_id_sets = set()
+
+    def _add(alias: str, mids: List[str]) -> None:
+        if not mids:
+            return
+        key = tuple(mids)
+        if key in seen_id_sets:
+            return
+        seen_id_sets.add(key)
+        found.append((alias, list(mids)))
+
+    def _contains(haystack: str, needle: str) -> bool:
+        """中文直接子串匹配；英文/数字按词边界匹配，避免 'ice' 命中 'notice'。"""
+        if not needle:
+            return False
+        if needle.isascii():
+            pattern = r"(?<![a-z0-9])" + re.escape(needle) + r"(?![a-z0-9])"
+            return re.search(pattern, haystack) is not None
+        return needle in haystack
+
+    # 1) 显式写 '#' 的形式
+    for match in re.finditer(r"[#＃]\s*([A-Za-z0-9\u4e00-\u9fff_\-\.]+)", text):
+        candidate = match.group(1)
+        _add("#" + candidate, lookup_typical(candidate))
+
+    # 2) "XX型结构" / "XX结构" 形式
+    for match in re.finditer(
+        r"([A-Za-z0-9\u4e00-\u9fff_\-\.]{1,20}?)(?:型结构|型晶体|结构)",
+        text,
+    ):
+        candidate = match.group(1)
+        _add(candidate, lookup_typical(candidate))
+
+    # 3) 文本中直接出现的已知典型结构名称（如“和石墨相比”）
+    with _LOCK:
+        aliases = list(_get_cache().items())
+    for alias, ids in aliases:
+        base = normalize_structure_name(alias)
+        # 单字别名（如“冰”）只在显式写法中匹配，避免误报
+        if len(base) < 2:
+            continue
+        if _contains(text_lower, base):
+            _add(alias, ids)
+
+    return found
+
+
+def typical_structure_catalog() -> List[str]:
+    """返回用于 AI 提示的典型结构目录，如 ['#金红石 -> mp-2657', ...]。"""
+    items: List[str] = []
+    for alias in all_typical_aliases():
+        mids = lookup_typical(alias)
+        if mids:
+            items.append(f"{alias} -> {', '.join(mids)}")
+    return items
 
 
 # ---------------- 对外接口 ----------------
