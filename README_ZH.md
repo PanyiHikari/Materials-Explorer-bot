@@ -27,7 +27,7 @@ pip install mp-api pymatgen openai
 
 任选一种方式：
 
-- **方式 A（推荐）**：从仓库 Releases 页面下载最新的 `materials_project.zip`，解压到 `plugins/` 目录
+- **方式 A（推荐）**：从仓库 Releases 页面下载最新的 `materials_project.zip`，解压到 `plugins/` 目录, **记得去下载** `alias_dict.json`
 - **方式 B**：`git clone` 仓库，将 `materials_project/` 目录复制到项目的 `plugins/` 下
 
 目录结构：
