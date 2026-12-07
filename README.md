@@ -27,7 +27,7 @@ pip install mp-api pymatgen openai
 
 Choose one:
 
-- **Option A (recommended)**: Download `materials_project.zip` from the repository's Releases page and unzip into `plugins/`
+- **Option A (recommended)**: Download `materials_project.zip` from the repository's Releases page and unzip into `plugins/`, **do not forget** `alias_dict.json`
 - **Option B**: `git clone` the repository and copy `materials_project/` into your project's `plugins/`
 
 Directory layout:
