@@ -133,7 +133,7 @@ TOOLS = [
         "function": {
             "name": "mp_search_for_ask",
             "description": (
-                "在 Materials Project 中搜索晶体材料，用于 /mp.ask 问答过程中需要"
+                "在 Materials Project 中搜索晶体材料，用于 /mp ask 问答过程中需要"
                 "定位某个晶体的场景。当问题中指定了一个与当前晶体不同的化学式、"
                 "元素组合，或者**某个物质名称/俗名/别名（如'萤石'、'石英'、'金红石'）**时使用。"
                 "**如果用户使用的是物质名称/别名，必须原样作为 formula 参数传递，"
@@ -294,7 +294,7 @@ _MP_COMMAND_PREFIXES = ("/mp", "／mp")
 
 
 def _looks_like_mp_command(text: str) -> bool:
-    """判断文本是否是一条 MP 插件指令（如 /mp.search SiO2）"""
+    """判断文本是否是一条 MP 插件指令（如 /mp search SiO2）"""
     t = text.strip()
     for p in _MP_COMMAND_PREFIXES:
         if t.startswith(p):
@@ -496,7 +496,7 @@ async def analyze_message(
         return None
 
     # 读取阈值
-    # 优先取群级配置（/mp.minconf 写入），否则用 config 里的全局默认值
+    # 优先取群级配置（/mp minconf 写入），否则用 config 里的全局默认值
     from .config import config
     threshold = get_min_confidence(group_id) if group_id else config.ai_watch_min_confidence
 
@@ -632,7 +632,7 @@ async def ask_question(bot, event, question: str):
 
     group_id = _get_group_id(event)
     if not is_ask_enabled(group_id):
-        await bot.send(event, "/mp.ask 指令已禁用")
+        await bot.send(event, "/mp ask 指令已禁用")
         return
 
     ctx = get_context(group_id)

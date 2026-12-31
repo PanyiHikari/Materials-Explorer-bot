@@ -395,9 +395,9 @@ F_{hkl} = Σⱼ fⱼ exp[2πi(hxⱼ + kyⱼ + lzⱼ)]
    - 立方 3 次轴：沿 **⟨111⟩** 体对角线。
    - 2 次轴 / 镜面：沿 **[100]、[010]、[001]** 或 ⟨110⟩ 等，取决于空间群设置。
 3. 调用投影工具沿该方向渲染：
-   - 沿 c 轴 4 次轴 → `/mp.prev <material_id> 001`
-   - 立方体对角线 3 次轴 → `/mp.prev <material_id> 111`
-   - 沿 a 轴 2 次轴 → `/mp.prev <material_id> 100`
+   - 沿 c 轴 4 次轴 → `/mp prev --hkl=001 <material_id>`
+   - 立方体对角线 3 次轴 → `/mp prev --hkl=111 <material_id>`
+   - 沿 a 轴 2 次轴 → `/mp prev --hkl=100 <material_id>`
 
 ### 典型示例
 - **XeF₂（mp-22885，P 4/m m m）**：4 次轴沿 c 轴，回答“沿 c 轴方向过 Xe 原子”，并给出 **(001)** 投影。

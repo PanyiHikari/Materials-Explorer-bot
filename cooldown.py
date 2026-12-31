@@ -10,7 +10,7 @@ class CooldownManager:
         self.cooldown = cooldown_seconds
         # group_id -> (last_mp_time, last_search_time)
         self._timers: Dict[str, Tuple[float, float]] = {}
-        # group_id -> (window_start, count)  用于 /mp.res 与 /mp.res.prev
+        # group_id -> (window_start, count)  用于 /mp fetch res-* 与 /mp prev res-*
         self._res_windows: Dict[str, Tuple[float, int]] = {}
 
     # 内部工具
@@ -24,7 +24,7 @@ class CooldownManager:
         """向上取整返回剩余秒数，至少 1 秒"""
         return max(1, math.ceil(self.cooldown - elapsed))
 
-    # /mp 与 /mp.prev
+    # /mp fetch 与 /mp prev
 
     def check_mp(self, group_id: str) -> Tuple[bool, int]:
         mp_time, _ = self._get_timers(group_id)
@@ -37,7 +37,7 @@ class CooldownManager:
         mp_time, search_time = self._get_timers(group_id)
         self._timers[group_id] = (time.time(), search_time)
 
-    # /mp.search
+    # /mp search
 
     def check_search(self, group_id: str) -> Tuple[bool, int]:
         _, search_time = self._get_timers(group_id)
@@ -50,7 +50,7 @@ class CooldownManager:
         mp_time, search_time = self._get_timers(group_id)
         self._timers[group_id] = (mp_time, time.time())
 
-    # /mp.res 与 /mp.res.prev
+    # /mp fetch res-* 与 /mp prev res-*
 
     def check_res(self, group_id: str) -> Tuple[bool, int]:
         now = time.time()

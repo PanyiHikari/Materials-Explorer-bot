@@ -25,7 +25,7 @@ def _dict_files() -> List[str]:
 
 
 def _primary_path() -> str:
-    """主字典路径（/mp.dict 写入目标）"""
+    """主字典路径（/mp dict 写入目标）"""
     return os.path.join(_PLUGIN_DIR, _PRIMARY_FILENAME)
 
 
@@ -358,7 +358,7 @@ def all_aliases() -> List[str]:
 
 
 def stats() -> dict:
-    """返回字典的加载统计信息（用于 /mp.dict.stats）"""
+    """返回字典的加载统计信息（用于 /mp dict stat）"""
     with _LOCK:
         files = _dict_files()
         data = _get_cache()
