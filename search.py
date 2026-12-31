@@ -65,6 +65,9 @@ def set_cache(group_id: str, results: List[Dict], query: str) -> SearchCache:
 def clear_cache(group_id: str):
     _search_caches.pop(group_id, None)
 
+def clear_all_caches():
+    _search_caches.clear()
+
 def next_page(group_id: str) -> Optional[str]:
     cache = get_cache(group_id)
     if cache is None:

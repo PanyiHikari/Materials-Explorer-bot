@@ -1,7 +1,11 @@
 import asyncio
 import os
 import shutil
+import signal
+import subprocess
+import sys
 import tempfile
+import time
 from typing import Optional
 
 import numpy as np
@@ -36,17 +40,142 @@ def compute_vesta_rotation(structure, view: str):
     return a, b, 0.0
 
 
+def _is_executable(path: str) -> bool:
+    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def resolve_vesta_exec(configured: str = "") -> Optional[str]:
+    """定位 VESTA 可执行文件。
+
+    支持直接填写可执行文件、填写安装目录（如 /opt/VESTA），或只写
+    命令名（依赖 PATH）。Linux 上同时兼容 VESTA / VESTA-gui 两种命名。
+    """
+    candidates: list[str] = []
+    value = (configured or "").strip()
+    if value:
+        expanded = os.path.expanduser(value)
+        if os.path.isdir(expanded):
+            candidates.extend(
+                os.path.join(expanded, name)
+                for name in ("VESTA", "VESTA-gui", "vesta", "vesta-gui")
+            )
+        else:
+            candidates.append(expanded)
+    candidates.extend(["VESTA", "vesta", "VESTA-gui", "vesta-gui"])
+
+    for candidate in candidates:
+        expanded = os.path.expanduser(candidate)
+        if os.path.dirname(expanded):
+            if _is_executable(expanded):
+                return os.path.abspath(expanded)
+            continue
+        found = shutil.which(expanded)
+        if found:
+            return found
+    return None
+
+
+def _prepare_launch(
+    vesta_exec: str, args: list[str]
+) -> tuple[Optional[list[str]], dict[str, str], Optional[str]]:
+    """组装启动命令与运行环境。
+
+    无桌面的 Linux 服务器没有 DISPLAY，VESTA 的 -export_img 属于需要图形
+    窗口的命令，因此自动用 xvfb-run 提供虚拟 X11，并启用 Mesa 软件渲染。
+    """
+    env = os.environ.copy()
+    command = [vesta_exec, *args]
+    error: Optional[str] = None
+
+    if sys.platform.startswith("linux"):
+        # 官方 Linux 包把 libVESTA.so 放在可执行文件旁边。
+        exe_dir = os.path.dirname(os.path.realpath(vesta_exec))
+        ld_paths = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p]
+        if exe_dir and exe_dir not in ld_paths:
+            env["LD_LIBRARY_PATH"] = ":".join([exe_dir, *ld_paths])
+
+        if not env.get("DISPLAY"):
+            xvfb_run = shutil.which("xvfb-run")
+            if not xvfb_run:
+                error = (
+                    "未检测到 DISPLAY 且找不到 xvfb-run，无法在无桌面环境导出图片；"
+                    "请安装 xvfb（apt install xvfb xauth x11-xkb-utils xkb-data）"
+                )
+                return None, env, error
+            command = [
+                xvfb_run,
+                "-a",
+                "-s",
+                "-screen 0 1600x1200x24",
+                *command,
+            ]
+            env.setdefault("LIBGL_ALWAYS_SOFTWARE", "1")
+
+    return command, env, error
+
+
+def _stop_process(proc: subprocess.Popen) -> None:
+    """结束 VESTA 及其子进程（xvfb-run 会额外拉起 Xvfb）。"""
+    if proc.poll() is not None:
+        return
+
+    if os.name == "posix":
+        try:
+            # Popen 使用了 start_new_session=True，进程组 ID 即 pid。
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                logger.warning("VESTA 进程在强制结束后仍未退出")
+    else:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def _file_size(path: str) -> int:
+    try:
+        return os.path.getsize(path) if os.path.exists(path) else 0
+    except OSError:
+        return 0
+
+
 def _sync_render_vesta(
     cif_path: str,
     output_png: str,
     view: Optional[str] = None,
     vesta_exec: str = "VESTA",
 ) -> bool:
-    import subprocess
-    import time
     from pymatgen.core import Structure
 
-    args = [vesta_exec, "-open", cif_path]
+    resolved = resolve_vesta_exec(vesta_exec)
+    if not resolved:
+        logger.error(
+            "VESTA 可执行文件未找到（VESTA_EXEC={!r}）。"
+            "Debian 上请设置 VESTA_EXEC=/opt/VESTA/VESTA 并确认有执行权限。",
+            vesta_exec,
+        )
+        return False
+
+    args = ["-open", cif_path]
 
     if view:
         try:
@@ -65,47 +194,68 @@ def _sync_render_vesta(
 
     args += ["-export_img", output_png, "-close"]
 
-    proc = None
+    command, env, error = _prepare_launch(resolved, args)
+    if error or command is None:
+        logger.error(error or "VESTA 启动参数生成失败")
+        return False
+
+    popen_kwargs: dict = {}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+
+    proc: Optional[subprocess.Popen] = None
     try:
         proc = subprocess.Popen(
-            args,
+            command,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=env,
+            **popen_kwargs,
         )
 
-        for _ in range(config.image_timeout):
-            if os.path.exists(output_png) and os.path.getsize(output_png) > 0:
-                logger.info(f"VESTA 图片已生成: {output_png}，正在终止进程...")
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-                return True
-            time.sleep(1)
+        deadline = time.monotonic() + max(int(config.image_timeout), 1)
+        last_size = -1
+        stable_checks = 0
+
+        while time.monotonic() < deadline:
+            size = _file_size(output_png)
+            if size > 0:
+                # 等到文件大小连续两次不变，避免读到还没写完的 PNG。
+                if size == last_size:
+                    stable_checks += 1
+                else:
+                    last_size = size
+                    stable_checks = 0
+                if stable_checks >= 1:
+                    logger.info(
+                        f"VESTA 图片已生成: {output_png}，正在终止进程..."
+                    )
+                    _stop_process(proc)
+                    return True
+
+            if proc.poll() is not None:
+                logger.warning(
+                    "VESTA 进程提前退出（returncode={}），未生成 {}",
+                    proc.returncode,
+                    output_png,
+                )
+                return False
+
+            time.sleep(0.5)
 
         logger.warning(f"VESTA 图片生成超时: {output_png}")
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        _stop_process(proc)
         return False
 
     except FileNotFoundError:
-        logger.error(f"VESTA 可执行文件未找到: {vesta_exec}")
+        logger.error(f"VESTA 可执行文件未找到: {resolved}")
         return False
     except Exception as e:
         logger.opt(exception=e).error("VESTA 渲染失败")
-        if proc:
-            try:
-                proc.kill()
-                proc.wait()
-            except Exception:
-                pass
         return False
+    finally:
+        if proc is not None and proc.poll() is None:
+            _stop_process(proc)
 
 
 async def render_crystal_vesta(
@@ -120,21 +270,15 @@ async def render_crystal_vesta(
     cif_path = os.path.join(tmpdir, f"{material_id}.cif")
     png_path = os.path.join(tmpdir, f"{material_id}.png")
 
-    with open(cif_path, "w") as f:
+    with open(cif_path, "w", encoding="utf-8") as f:
         f.write(cif_text)
-
-    vesta_exec = config.vesta_exec or "VESTA"
-    if not os.path.exists(vesta_exec):
-        found = shutil.which("VESTA")
-        if found:
-            vesta_exec = found
 
     success = await asyncio.to_thread(
         _sync_render_vesta,
         cif_path,
         png_path,
         view,
-        vesta_exec,
+        config.vesta_exec or "VESTA",
     )
 
     if success and os.path.exists(png_path):
